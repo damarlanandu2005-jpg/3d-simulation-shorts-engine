@@ -9,12 +9,6 @@ on:
         default: "8"
         type: choice
         options: ["4", "8", "16"]
-      chunk_count:
-        description: Number of parallel render workers
-        required: true
-        default: "5"
-        type: choice
-        options: ["3", "5", "10"]
 
 permissions:
   contents: read

@@ -1,0 +1,142 @@
+name: Ice Floats - split Blender render
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: Cycles samples per frame (8 for preview, 16 for cleaner output)
+        required: true
+        default: "8"
+        type: choice
+        options: ["4", "8", "16"]
+      chunk_count:
+        description: Number of parallel render workers
+        required: true
+        default: "5"
+        type: choice
+        options: ["3", "5", "10"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ice-floats-render-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    name: Render chunk ${{ matrix.chunk }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chunk: 1
+            start: 1
+            end: 300
+          - chunk: 2
+            start: 301
+            end: 600
+          - chunk: 3
+            start: 601
+            end: 900
+          - chunk: 4
+            start: 901
+            end: 1200
+          - chunk: 5
+            start: 1201
+            end: 1500
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libgl1 libxi6 libxxf86vm1 libxfixes3 libxrender1 libsm6
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Blender Python module
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "bpy==4.5.16" "numpy<2"
+
+      - name: Render assigned global frame range
+        env:
+          FRAME_START: ${{ matrix.start }}
+          FRAME_END: ${{ matrix.end }}
+          FRAME_DIR: frames
+          SAMPLES: ${{ inputs.samples }}
+          BLENDER_THREADS: "2"
+        run: |
+          mkdir -p frames
+          python projects/ice_float/ice_float_short.py
+
+      - name: Verify expected frames
+        env:
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+        run: |
+          python - <<'PY'
+          import os
+          start, end = int(os.environ["START"]), int(os.environ["END"])
+          missing = [f"frames/frame_{i:04d}.png" for i in range(start, end + 1)
+                     if not os.path.isfile(f"frames/frame_{i:04d}.png")]
+          if missing:
+              raise SystemExit(f"Missing {len(missing)} frames; first missing: {missing[:5]}")
+          print(f"Verified {end-start+1} frames ({start}-{end})")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ice-floats-frames-${{ matrix.chunk }}
+          path: frames/frame_*.png
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  assemble:
+    name: Assemble final MP4
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ice-floats-frames-*
+          path: frames
+          merge-multiple: true
+
+      - name: Verify all 1500 frames and encode
+        run: |
+          python - <<'PY'
+          import os
+          expected = 1500
+          missing = [i for i in range(1, expected + 1)
+                     if not os.path.isfile(f"frames/frame_{i:04d}.png")]
+          if missing:
+              raise SystemExit(f"Cannot assemble: {len(missing)} frames missing; first: {missing[:10]}")
+          print(f"All {expected} frames are present.")
+          PY
+          ffmpeg -y -framerate 30 -start_number 1 -i frames/frame_%04d.png \
+            -frames:v 1500 -c:v libx264 -preset medium -crf 18 \
+            -pix_fmt yuv420p -movflags +faststart ice_floats_video.mp4
+          ffprobe -v error -show_entries format=duration,size \
+            -of default=noprint_wrappers=1 ice_floats_video.mp4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ice-floats-final-video
+          path: ice_floats_video.mp4
+          if-no-files-found: error
+          retention-days: 7
